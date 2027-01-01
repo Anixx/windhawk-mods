@@ -2,7 +2,7 @@
 // @id              win10-taskbar-per-app-volume-control
 // @name            Win10 Taskbar Per-App Volume Control
 // @description     Adjust per-app volume by scrolling the mouse wheel over Win10 taskbar buttons
-// @version         1.0.1
+// @version         1.0.2
 // @author          Anixx
 // @github 			https://github.com/Anixx
 // @include         explorer.exe
@@ -34,6 +34,7 @@ volume. A tooltip follows your cursor showing the current volume level.
 // ==/WindhawkModSettings==
 
 
+#include <atomic>
 #include <windowsx.h>
 #include <commctrl.h>
 #include <oleacc.h>
@@ -44,62 +45,138 @@ volume. A tooltip follows your cursor showing the current volume level.
 #include <unordered_set>
 
 struct {
-    int volumeStep;
+    std::atomic_int volumeStep;
 } g_settings;
 
-static HWND g_tooltipWnd = nullptr;
-static UINT_PTR g_hideTimerId = 0;
-static bool g_initialized = false;
+// One private UI thread per Explorer process, started only by the first real
+// volume change. No timer callback is ever queued on the Explorer thread.
+static std::atomic_bool g_initialized{false};
 static WCHAR g_volumeLabel[64] = L"Volume";
+static constexpr DWORD kTipLifetime = 1500;
+struct Request {
+    ULONGLONG serial = 0;
+    ULONGLONG until = 0;
+    POINT pt{};
+    int percent = 0;
+};
+static SRWLOCK g_tipLock = SRWLOCK_INIT;
+static HANDLE g_wake = nullptr;
+static HANDLE g_thread = nullptr;
+static Request g_latest;
+static bool g_stopping = false;
 
-// ─── Tooltip ────────────────────────────────────────────────────
+struct Tip {
+    HWND wnd = nullptr;
+    WCHAR text[128]{};
+    TTTOOLINFOW tool{};
 
-static void CALLBACK HideTimerProc(HWND, UINT, UINT_PTR id, DWORD) {
-    KillTimer(nullptr, id);
-    g_hideTimerId = 0;
-    if (g_tooltipWnd) {
-        TTTOOLINFOW ti{};
-        ti.cbSize = sizeof(ti);
-        ti.hwnd = nullptr;
-        ti.uId = 1;
-        SendMessageW(g_tooltipWnd, TTM_TRACKACTIVATE, FALSE, (LPARAM)&ti);
+    void reset() {
+        if (!wnd) return;
+        if (GetWindowThreadProcessId(wnd, nullptr) == GetCurrentThreadId()) {
+            SendMessageW(wnd, TTM_TRACKACTIVATE, FALSE, (LPARAM)&tool);
+            SendMessageW(wnd, TTM_POP, 0, 0);
+            ShowWindow(wnd, SW_HIDE);
+            DestroyWindow(wnd);
+        }
+        wnd = nullptr;
     }
+    void show(const Request& r) {
+        if (wnd && GetWindowThreadProcessId(wnd, nullptr) != GetCurrentThreadId())
+            wnd = nullptr;
+        if (!wnd) {
+            wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (!wnd) return;
+            tool = {};
+            tool.cbSize = TTTOOLINFOW_V2_SIZE;
+            tool.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+            tool.uId = 1;
+            tool.lpszText = text;
+            if (!SendMessageW(wnd, TTM_ADDTOOLW, 0, (LPARAM)&tool)) {
+                reset();
+                return;
+            }
+        }
+        wsprintfW(text, L"%s: %d%%", g_volumeLabel, r.percent);
+        SendMessageW(wnd, TTM_UPDATETIPTEXTW, 0, (LPARAM)&tool);
+        SendMessageW(wnd, TTM_TRACKPOSITION, 0,
+                     MAKELPARAM(r.pt.x + 16, r.pt.y - 40));
+        SendMessageW(wnd, TTM_TRACKACTIVATE, TRUE, (LPARAM)&tool);
+    }
+};
+
+static DWORD WINAPI TipThread(void*) {
+    Tip tip{};
+    ULONGLONG seen = 0;
+    for (;;) {
+        AcquireSRWLockShared(&g_tipLock);
+        const Request r = g_latest;
+        const bool stopping = g_stopping;
+        ReleaseSRWLockShared(&g_tipLock);
+        if (stopping) break;
+        // Use the deadline of the last scroll, not the time at which a busy
+        // thread first had a chance to draw. Never replay expired requests.
+        if (seen != r.serial) {
+            seen = r.serial;
+            if (GetTickCount64() < r.until) tip.show(r);
+        }
+        const auto now = GetTickCount64();
+        if (now >= r.until) tip.reset();
+        const DWORD timeout = tip.wnd ? DWORD(r.until - now) : INFINITE;
+        DWORD wait = MsgWaitForMultipleObjectsEx(1, &g_wake, timeout,
+                                                  QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (wait == WAIT_FAILED) break;
+        if (wait == WAIT_OBJECT_0 + 1) {
+            // Bound each batch so even a flood of messages cannot defer expiry.
+            MSG msg;
+            for (int i = 0; i < 32 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); ++i) {
+                if (msg.message == WM_QUIT) {
+                    tip.reset();
+                    return 0;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    tip.reset();
+    return 0;
 }
 
 static void ShowVolumeTooltip(int volumePercent, POINT pt) {
-    if (!g_tooltipWnd) {
-        g_tooltipWnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TRANSPARENT,
-            TOOLTIPS_CLASSW, nullptr,
-            WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
-            CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
-            nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
-        if (!g_tooltipWnd) return;
-
-        TTTOOLINFOW ti{};
-        ti.cbSize = sizeof(ti);
-        ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
-        ti.hwnd = nullptr;
-        ti.uId = 1;
-        ti.lpszText = (LPWSTR)L"";
-        SendMessageW(g_tooltipWnd, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    AcquireSRWLockExclusive(&g_tipLock);
+    if (!g_stopping && g_initialized.load()) {
+        if (g_thread && WaitForSingleObject(g_thread, 0) == WAIT_OBJECT_0) {
+            CloseHandle(g_thread);
+            g_thread = nullptr;
+        }
+        if (!g_wake) g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (g_wake && !g_thread)
+            g_thread = CreateThread(nullptr, 0, TipThread, nullptr, 0, nullptr);
+        if (g_thread) {
+            g_latest = {g_latest.serial + 1, GetTickCount64() + kTipLifetime,
+                        pt, volumePercent};
+            SetEvent(g_wake);
+        }
     }
+    ReleaseSRWLockExclusive(&g_tipLock);
+}
 
-    WCHAR buf[128];
-    wsprintfW(buf, L"%s: %d%%", g_volumeLabel, volumePercent);
-
-    TTTOOLINFOW ti{};
-    ti.cbSize = sizeof(ti);
-    ti.hwnd = nullptr;
-    ti.uId = 1;
-    ti.lpszText = buf;
-    SendMessageW(g_tooltipWnd, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
-    SendMessageW(g_tooltipWnd, TTM_TRACKPOSITION, 0,
-                 MAKELPARAM(pt.x + 16, pt.y - 40));
-    SendMessageW(g_tooltipWnd, TTM_TRACKACTIVATE, TRUE, (LPARAM)&ti);
-
-    if (g_hideTimerId) KillTimer(nullptr, g_hideTimerId);
-    g_hideTimerId = SetTimer(nullptr, 0, 1500, HideTimerProc);
+static void StopTipThread() {
+    AcquireSRWLockExclusive(&g_tipLock);
+    g_stopping = true;
+    HANDLE thread = g_thread;
+    if (g_wake) SetEvent(g_wake);
+    ReleaseSRWLockExclusive(&g_tipLock);
+    if (thread) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+    if (g_wake) CloseHandle(g_wake);
+    g_thread = nullptr;
+    g_wake = nullptr;
 }
 
 // ─── Process tree ───────────────────────────────────────────────
@@ -323,7 +400,7 @@ LRESULT WINAPI HookedDispatchMessageW(const MSG* lpMsg) {
             short delta = GET_WHEEL_DELTA_WPARAM(lpMsg->wParam);
             DWORD pid = GetPidFromTaskbarPoint(pt);
             if (pid) {
-                float step = (float)g_settings.volumeStep / 100.0f;
+                float step = (float)g_settings.volumeStep.load() / 100.0f;
                 float currentVol = -1.0f;
                 AdjustProcessVolume(pid, -1.0f, &currentVol);
 
@@ -346,9 +423,8 @@ LRESULT WINAPI HookedDispatchMessageW(const MSG* lpMsg) {
 // ─── Settings ───────────────────────────────────────────────────
 
 static void LoadSettings() {
-    g_settings.volumeStep = Wh_GetIntSetting(L"volumeStep");
-    if (g_settings.volumeStep < 1) g_settings.volumeStep = 1;
-    if (g_settings.volumeStep > 20) g_settings.volumeStep = 20;
+    int step = Wh_GetIntSetting(L"volumeStep");
+    g_settings.volumeStep.store((std::max)(1, (std::min)(20, step)));
 }
 
 static void LoadVolumeLabel() {
@@ -366,6 +442,8 @@ static void LoadVolumeLabel() {
 // ─── Mod lifecycle ──────────────────────────────────────────────
 
 BOOL Wh_ModInit() {
+    g_stopping = false;
+    g_latest = {};
     LoadSettings();
     LoadVolumeLabel();
 
@@ -377,17 +455,13 @@ BOOL Wh_ModInit() {
     return TRUE;
 }
 
-void Wh_ModUninit() {
-    g_initialized = false;
+void Wh_ModBeforeUninit() {
+    g_initialized.store(false);
+}
 
-    if (g_hideTimerId) {
-        KillTimer(nullptr, g_hideTimerId);
-        g_hideTimerId = 0;
-    }
-    if (g_tooltipWnd) {
-        DestroyWindow(g_tooltipWnd);
-        g_tooltipWnd = nullptr;
-    }
+void Wh_ModUninit() {
+    g_initialized.store(false);
+    StopTipThread();
 }
 
 void Wh_ModSettingsChanged() {
